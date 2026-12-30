@@ -223,6 +223,10 @@ INSERT OR IGNORE INTO categories (name, source, github_path, enabled_by_default)
 INSERT OR IGNORE INTO websafe_categories (name, github_path) VALUES
   ('Tracking', 'categories/tracking.txt'),
   ('Ads', 'categories/ads.txt');
+
+INSERT OR IGNORE INTO proxy_bypass_groups (name, description, cidrs, enabled) VALUES
+  ('Google Workspace', 'Gmail, Drive, Meet y servicios de Google (salen directo, sin proxy)', '', 1),
+  ('Microsoft 365', 'Outlook, Teams, Office y login de Microsoft (salen directo, sin proxy)', '', 1);
 SEEDEOF
 
 # ---------- 6. Usuario admin ----------
@@ -244,6 +248,30 @@ chmod 600 "$INSTALL_DIR/.env"
 # ---------- 8. Carpetas ----------
 mkdir -p /var/log/coltan /etc/dnsmasq.d/clients /etc/dnsmasq.d/websafe /etc/sniproxy/clients "$REPO_CATEGORIES_DIR"
 chmod 777 /var/log/coltan
+
+# Rotación de logs (dnsmasq reabre su log con SIGUSR2)
+cat > /etc/logrotate.d/coltan << 'LOGEOF'
+/var/log/coltan/dnsmasq-client-*.log {
+    daily
+    rotate 7
+    compress
+    delaycompress
+    missingok
+    notifempty
+    sharedscripts
+    postrotate
+        for f in /run/dnsmasq-client-*.pid; do [ -f "$f" ] && kill -USR2 "$(cat "$f")" 2>/dev/null; done; true
+    endscript
+}
+/var/log/coltan/p0f.log /var/log/coltan/report-check.log {
+    weekly
+    rotate 4
+    compress
+    missingok
+    notifempty
+    copytruncate
+}
+LOGEOF
 
 # ---------- 9. dnsmasq global (LAN libre) ----------
 say "Configurando dnsmasq global..."
@@ -298,7 +326,7 @@ After=network.target
 
 [Service]
 Type=simple
-ExecStart=/usr/sbin/dnsmasq --conf-file=/etc/dnsmasq.d/clients/client_%i.conf --keep-in-foreground --no-daemon
+ExecStart=/usr/sbin/dnsmasq --conf-file=/etc/dnsmasq.d/clients/client_%i.conf --keep-in-foreground
 Restart=on-failure
 RestartSec=3
 
@@ -496,6 +524,17 @@ systemctl enable --now coltan-bypass-sync.timer
 systemctl enable --now coltan-websafe-sync.timer
 systemctl enable --now coltan-traffic-collector.timer
 systemctl enable --now coltan-report-check.timer
+
+# ---------- Primera sincronización de bypass (Google / Microsoft) ----------
+say "Sincronizando rangos de bypass de Google y Microsoft..."
+(cd "$INSTALL_DIR" && node -e "
+const b = require('./bypass-sync.service');
+(async () => {
+  console.log(JSON.stringify(await b.syncAllBypassGroups()));
+  console.log(JSON.stringify(await b.syncMicrosoftAuthHosts()));
+  require('./firewall.service').applyRuleset();
+})().catch(e => console.error('sync de bypass:', e.message));
+") || echo "  (no se pudo sincronizar ahora; lo hace el timer diario)"
 
 # ---------- 13. IP estática (al final, para no cortar la instalación) ----------
 FINAL_IP="${CUR_IP}"
